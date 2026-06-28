@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Data
+data/raw/*
+data/processed/*
+!data/sample/
+
+# Reports generated automatically
+reports/figures/*
+reports/tables/*
+
+# Environment variables
+.env
+
+# OS / IDE
+.DS_Store
+.vscode/
