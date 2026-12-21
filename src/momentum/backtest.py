@@ -15,6 +15,7 @@ from momentum.portfolios import (
     time_series_weights,
     trend_salience_long_only_weights,
     trend_salience_weights,
+    rank_weighted_long_only_weights,
     rank_weighted_long_short_weights,
     value_weighted_long_short_weights,
     inverse_volatility_weighted_long_short_weights,
@@ -25,6 +26,8 @@ from momentum.signals import (
     volatility_adjusted_momentum_signal,
     valid_assets,
 )
+
+from momentum.data_loader import calculate_stock_age_months
 
 
 @dataclass
@@ -43,6 +46,27 @@ class BacktestConfig:
 def portfolio_return(weights: pd.Series, next_returns: pd.Series) -> float:
     aligned_returns = next_returns.reindex(weights.index)
     return float((weights * aligned_returns).sum(skipna=True))
+
+def drift_portfolio_weights(
+    weights: pd.Series,
+    asset_returns: pd.Series,
+) -> pd.Series:
+    """
+    Calculate portfolio weights after one month of asset returns,
+    before the next rebalance.
+
+    Assumes no trading during the month.
+    Missing returns are treated as zero, consistently with portfolio_return().
+    """
+    returns = asset_returns.reindex(weights.index).fillna(0.0)
+
+    portfolio_growth = 1.0 + float((weights * returns).sum())
+
+    if portfolio_growth <= 0:
+        raise ValueError("Portfolio value must remain positive")
+
+    return weights * (1.0 + returns) / portfolio_growth
+
 
 def compute_transaction_cost(
     current_weights: pd.Series,
@@ -111,6 +135,9 @@ def run_backtest(
     eligibility: pd.DataFrame | None = None,
     market_cap: pd.DataFrame | None = None,
     spread: pd.DataFrame | None = None,
+    delist_month_by_asset: pd.Series | None = None,
+    start_date: str | None = None,
+    listing_dates: pd.Series | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, pd.DataFrame]]:
     """
     Run monthly rolling-window backtest.
@@ -168,6 +195,7 @@ def run_backtest(
     "conventional_momentum_rank_weighted",
     "volatility_adjusted_momentum",
     "volatility_adjusted_rank_weighted_momentum",
+    "volatility_adjusted_rank_weighted_momentum_smoothed",
     "conventional_momentum_value_weighted",
     "conventional_momentum_inverse_vol_weighted",
 
@@ -176,12 +204,20 @@ def run_backtest(
     "tsmom_long_only",
     "trend_salience_winners_only",
     "fresh_winners_only",
+    "volatility_adjusted_rank_weighted_long_only",
+    "volatility_adjusted_rank_weighted_long_only_smoothed",
 
     # Controls
     "equal_weighted",
     "random_long_short",
     "oracle_max_return",
-]
+    ]
+
+    if listing_dates is not None:
+        strategies.extend([
+            "volatility_adjusted_rank_weighted_new_stocks",
+            "volatility_adjusted_rank_weighted_established_stocks",
+        ])
 
     gross_records = []
     net_records = []
@@ -193,6 +229,11 @@ def run_backtest(
 
     
     start_i = config.lookback_months + config.skip_months
+    if start_date is not None:
+        start_i = max(
+            start_i,
+            returns.index.searchsorted(pd.Timestamp(start_date)),
+        )
 
     rng = np.random.default_rng(config.random_seed)
 
@@ -214,6 +255,19 @@ def run_backtest(
             eligible_assets = eligible_row[eligible_row].index
             assets = assets.intersection(eligible_assets)
 
+
+        # Remove stocks delisted before the holding month.
+        if delist_month_by_asset is not None:
+            last_known_month = returns.index[i - 1].to_period("M")
+
+            delist_months = delist_month_by_asset.reindex(assets)
+
+            already_delisted = (
+                delist_months.notna()
+                & (delist_months <= last_known_month)
+            )
+
+            assets = assets[~already_delisted.to_numpy()]
 
         formation_window = formation_window[assets]
         next_month_returns = next_month_returns.reindex(assets)
@@ -262,6 +316,13 @@ def run_backtest(
             top_quantile=config.top_quantile,
             bottom_quantile=config.bottom_quantile,
             gross_exposure=config.gross_exposure,
+        ),
+        "volatility_adjusted_rank_weighted_momentum_smoothed": rank_weighted_long_short_weights(
+            vol_adj_signal,
+            top_quantile=config.top_quantile,
+            bottom_quantile=config.bottom_quantile,
+            gross_exposure=config.gross_exposure,
+            rank_blend=0.5,
         ),
         "conventional_momentum_value_weighted": value_weighted_long_short_weights(
             conventional_signal,
@@ -319,6 +380,17 @@ def run_backtest(
             fallback_to_rank=True,
             min_leg_size=10,
         ),
+        "volatility_adjusted_rank_weighted_long_only": rank_weighted_long_only_weights(
+            vol_adj_signal,
+            top_quantile=config.top_quantile,
+            gross_exposure=config.gross_exposure,
+        ),
+        "volatility_adjusted_rank_weighted_long_only_smoothed": rank_weighted_long_only_weights(
+            vol_adj_signal,
+            top_quantile=config.top_quantile,
+            gross_exposure=config.gross_exposure,
+            rank_blend=0.5,
+        ),
 
         # Controls
         "equal_weighted": equal_weight_weights(assets),
@@ -346,9 +418,119 @@ def run_backtest(
         leg_row = {"date": date}
         diagnostic_row = {"date": date}
         diagnostic_row["eligible_asset_count"] = eligible_asset_count
+
+        if listing_dates is not None:
+            formation_date = returns.index[formation_end - 1]
+
+            ages = calculate_stock_age_months(
+                listing_dates,
+                formation_date,
+                assets,
+            )
+
+            diagnostic_row["new_stock_count"] = int(
+                (ages <= 36).sum()
+            )
+
+            diagnostic_row["established_stock_count"] = int(
+                (ages > 36).sum()
+            )
+
+            diagnostic_row["unknown_age_count"] = int(
+                ages.isna().sum()
+            )
+            new_assets = ages.index[(ages <= 36).fillna(False)]
+            established_assets = ages.index[(ages > 36).fillna(False)]
+
+            weights["volatility_adjusted_rank_weighted_new_stocks"] = (
+                rank_weighted_long_short_weights(
+                    vol_adj_signal.reindex(new_assets),
+                    top_quantile=config.top_quantile,
+                    bottom_quantile=config.bottom_quantile,
+                    gross_exposure=config.gross_exposure,
+                )
+            )
+
+            weights["volatility_adjusted_rank_weighted_established_stocks"] = (
+                rank_weighted_long_short_weights(
+                    vol_adj_signal.reindex(established_assets),
+                    top_quantile=config.top_quantile,
+                    bottom_quantile=config.bottom_quantile,
+                    gross_exposure=config.gross_exposure,
+                )
+            )
+
         for name in strategies:
             w = weights[name]
+            # Distribution of absolute weights among held stocks.
+            held_weights = w[w != 0].abs()
+
+            diagnostic_row[f"{name}_min_weight"] = held_weights.min()
+            diagnostic_row[f"{name}_median_weight"] = held_weights.median()
+            diagnostic_row[f"{name}_max_weight"] = held_weights.max()
+            # Count held stocks with missing holding-month returns.
+            # Identify held stocks with missing holding-month returns.
+            held_assets = w.index[w != 0]
+            missing_mask = next_month_returns.reindex(held_assets).isna()
+
+            diagnostic_row[f"{name}_missing_held_returns"] = int(
+                missing_mask.sum()
+            )
+
+            # Total absolute portfolio weight affected by missing returns.
+            missing_assets = missing_mask.index[missing_mask]
+
+            diagnostic_row[f"{name}_missing_weight"] = float(
+                w.loc[missing_assets].abs().sum()
+            )
+
+
             gross_ret = portfolio_return(w, next_month_returns)
+            if listing_dates is not None:
+                new_weights = w.reindex(new_assets).fillna(0.0)
+                established_weights = w.reindex(established_assets).fillna(0.0)
+
+                diagnostic_row[f"{name}_new_gross_weight"] = float(
+                    new_weights.abs().sum()
+                )
+                diagnostic_row[f"{name}_established_gross_weight"] = float(
+                    established_weights.abs().sum()
+                )
+
+                diagnostic_row[f"{name}_new_return_contribution"] = float(
+                    (
+                        new_weights
+                        * next_month_returns.reindex(new_assets)
+                    ).sum(skipna=True)
+                )
+
+                diagnostic_row[f"{name}_established_return_contribution"] = float(
+                    (
+                        established_weights
+                        * next_month_returns.reindex(established_assets)
+                    ).sum(skipna=True)
+                )
+                # Split each age group's exposure and return contribution
+                # into long and short positions.
+                for group, group_weights in [
+                    ("new", new_weights),
+                    ("established", established_weights),
+                ]:
+                    group_returns = next_month_returns.reindex(group_weights.index)
+
+                    for side, side_weights in [
+                        ("long", group_weights.where(group_weights > 0, 0.0)),
+                        ("short", group_weights.where(group_weights < 0, 0.0)),
+                    ]:
+                        diagnostic_row[f"{name}_{group}_{side}_gross_weight"] = float(
+                            side_weights.abs().sum()
+                        )
+
+                        diagnostic_row[f"{name}_{group}_{side}_return_contribution"] = float(
+                            (side_weights * group_returns).sum(skipna=True)
+                        )
+
+
             turnover = compute_turnover(w, previous_weights[name])
             transaction_cost = compute_transaction_cost(
                 current_weights=w,
@@ -377,7 +559,10 @@ def run_backtest(
             diagnostic_row[f"{name}_gross_exposure"] = float(w.abs().sum())
             diagnostic_row[f"{name}_net_exposure"] = float(w.sum())
 
-            previous_weights[name] = w
+            previous_weights[name] = drift_portfolio_weights(
+                w,
+                next_month_returns,
+            )
 
         gross_records.append(gross_row)
         net_records.append(net_row)

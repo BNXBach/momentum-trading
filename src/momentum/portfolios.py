@@ -482,11 +482,42 @@ def positive_signal_long_only_weights(
     return weights
 
 
+def rank_weighted_long_only_weights(
+    signal: pd.Series,
+    top_quantile: float = 0.8,
+    gross_exposure: float = 1.0,
+    rank_blend: float = 1.0,
+) -> pd.Series:
+    """Long-only portfolio with larger weights for stronger winners."""
+    if not 0.0 <= rank_blend <= 1.0:
+        raise ValueError("rank_blend must be between 0 and 1")
+    signal = signal.dropna()
+    weights = pd.Series(0.0, index=signal.index)
+
+    if signal.empty:
+        return weights
+
+    winners = signal[signal >= signal.quantile(top_quantile)]
+
+    ranks = winners.rank(method="first", ascending=True)
+
+    rank_weights = ranks / ranks.sum()
+    blended_weights = (
+        rank_blend * rank_weights
+        + (1.0 - rank_blend) / len(winners)
+    )
+
+    weights.loc[winners.index] = gross_exposure * blended_weights
+
+    return weights
+
+
 def rank_weighted_long_short_weights(
     signal: pd.Series,
     top_quantile: float = 0.8,
     bottom_quantile: float = 0.2,
     gross_exposure: float = 1.0,
+    rank_blend: float = 1.0,
 ) -> pd.Series:
     """
     Rank-weighted long-short portfolio.
@@ -503,6 +534,8 @@ def rank_weighted_long_short_weights(
         long leg sums to +0.5
         short leg sums to -0.5
     """
+    if not 0.0 <= rank_blend <= 1.0:
+        raise ValueError("rank_blend must be between 0 and 1")
     signal = signal.dropna()
     weights = pd.Series(0.0, index=signal.index)
 
@@ -522,12 +555,20 @@ def rank_weighted_long_short_weights(
         # Higher signal = stronger winner = larger weight
         long_scores = longs.rank(method="first", ascending=True)
         long_scores = long_scores / long_scores.sum()
+        long_scores = (
+            rank_blend * long_scores
+            + (1.0 - rank_blend) / len(longs)
+        )
         weights.loc[longs.index] = long_budget * long_scores
 
     if len(shorts) > 0:
         # Lower signal = worse loser = larger short weight
         short_scores = shorts.rank(method="first", ascending=False)
         short_scores = short_scores / short_scores.sum()
+        short_scores = (
+            rank_blend * short_scores
+            + (1.0 - rank_blend) / len(shorts)
+        )
         weights.loc[shorts.index] = -short_budget * short_scores
 
     return weights

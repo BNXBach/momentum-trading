@@ -11,13 +11,23 @@ from momentum.data_loader import (
     create_value_matrix,
     load_monthly_data,
     load_stocknames,
+    load_delisting_data,
+    apply_delisting_returns,
+    create_listing_date_series,
 )
 from momentum.metrics import summarize_returns
 
 DATA_PATH = Path("data/processed/projet_bach-development-20618.parquet")
 STOCKNAMES_PATH = Path("data/processed/projet_bach-development-20957.parquet")
-OUTPUT_DIR = Path("reports/tables")
-
+DELIST_PATH = Path("data/processed/projet_bach-development-21428.parquet")
+#OUTPUT_DIR = Path("reports/tables")
+#OUTPUT_DIR = Path("reports/tables_delisting_adjusted")
+# OUTPUT_DIR = Path("reports/tables_1963_onward")
+# OUTPUT_DIR = Path("reports/tables_1963_long_only")
+# OUTPUT_DIR = Path("reports/tables_1963_smoothed")
+# OUTPUT_DIR = Path("reports/tables_1963_age")
+# OUTPUT_DIR = Path("reports/tables_1963_age_strategies")
+OUTPUT_DIR = Path("reports/tables_1963_turnover_corrected")
 
 def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -27,9 +37,32 @@ def main() -> None:
 
     print("Loading stocknames...")
     stocknames = load_stocknames(STOCKNAMES_PATH)
+    listing_dates = create_listing_date_series(stocknames)
+
+    print("Securities with listing dates:", len(listing_dates))
 
     print("Attaching share codes...")
     df = attach_stocknames_info(df, stocknames)
+
+    print("Loading delisting records...")
+    delisting = load_delisting_data(DELIST_PATH)
+
+    print("Applying delisting return adjustment...")
+    df, delist_audit = apply_delisting_returns(df, delisting)
+
+    print("Delisting adjustment audit:")
+    for key, count in delist_audit.items():
+        print(f"  {key}: {count:,}")
+
+    # Delisting month of each non-active security.
+    delist_month_by_asset = (
+        delisting.loc[delisting["MDLSTCD"] != 100]
+        .assign(asset_id=lambda x: x["KYPERMNO"].astype(str))
+        .set_index("asset_id")["delist_month"]
+    )
+
+    print("Non-active securities:", len(delist_month_by_asset))
+
 
     print("Creating matrices...")
     returns = create_return_matrix(df)
@@ -103,10 +136,9 @@ def main() -> None:
     ),
     }
     subperiods = {
-    "1926_1962": ("1926-01-01", "1962-12-31"),
-    "1963_1999": ("1963-01-01", "1999-12-31"),
-    "2000_2010": ("2000-01-01", "2010-12-31"),
-    "2011_2022": ("2011-01-01", "2022-12-31"),
+        "1963_1999": ("1963-06-01", "1999-12-31"),
+        "2000_2010": ("2000-01-01", "2010-12-31"),
+        "2011_2022": ("2011-01-01", "2022-12-31"),
     }
 
     core_strategies = [
@@ -114,6 +146,11 @@ def main() -> None:
         "time_series_momentum",
         "volatility_adjusted_momentum",
         "volatility_adjusted_rank_weighted_momentum",
+        "volatility_adjusted_rank_weighted_momentum_smoothed",
+        "volatility_adjusted_rank_weighted_long_only",
+        "volatility_adjusted_rank_weighted_long_only_smoothed",
+        "volatility_adjusted_rank_weighted_new_stocks",
+        "volatility_adjusted_rank_weighted_established_stocks",
         "equal_weighted",
     ]
 
@@ -136,6 +173,9 @@ def main() -> None:
             eligibility=eligibility,
             market_cap=market_cap_matrix,
             spread=relative_spread_for_cost,
+            delist_month_by_asset=delist_month_by_asset,
+            start_date="1963-06-01",
+            listing_dates=listing_dates,
         )
 
         print("Summarizing results...")
@@ -167,6 +207,40 @@ def main() -> None:
         diagnostics["turnover"].to_csv(
             OUTPUT_DIR / f"{scenario_name}_turnover.csv"
         )
+        # Save monthly portfolio diagnostics for analysis and dashboard.
+        diagnostics["diagnostics"].to_csv(
+            OUTPUT_DIR / f"{scenario_name}_portfolio_diagnostics.csv"
+)
+
+        # Check missing holding-month returns for core strategies.
+        portfolio_diag = diagnostics["diagnostics"]
+
+        missing_columns = [
+            f"{strategy}_missing_held_returns"
+            for strategy in core_strategies
+        ]
+
+        print("\nMissing held returns by strategy:")
+        print(portfolio_diag[missing_columns].sum().to_string())
+
+        # Measure how much portfolio weight has missing returns.
+        missing_weight_summary = pd.DataFrame({
+            "avg_monthly_pct": {
+                name: portfolio_diag[f"{name}_missing_weight"].mean() * 100
+                for name in core_strategies
+            },
+            "max_monthly_pct": {
+                name: portfolio_diag[f"{name}_missing_weight"].max() * 100
+                for name in core_strategies
+            },
+            "months_affected": {
+                name: (portfolio_diag[f"{name}_missing_weight"] > 0).sum()
+                for name in core_strategies
+            },
+        })
+
+        print("\nMissing-return portfolio exposure:")
+        print(missing_weight_summary.round(3).to_string())
 
         gross_wealth = (1.0 + gross_returns).cumprod()
         net_wealth = (1.0 + net_returns).cumprod()

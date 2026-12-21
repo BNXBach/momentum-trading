@@ -1,8 +1,8 @@
 from pathlib import Path
 import pandas as pd
 
-RAW_PATH = Path("data/raw/projet_bach-development-20957.csv")
-OUT_PATH = Path("data/processed/projet_bach-development-20957.parquet")
+RAW_PATH = Path("data/raw/projet_bach-development-21428.csv")
+OUT_PATH = Path("data/processed/projet_bach-development-21428.parquet")
 
 def main() -> None:
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)

@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pandas as pd
+import numpy as np
 
 
 REQUIRED_COLUMNS = [
@@ -150,6 +151,59 @@ def load_stocknames(path: str | Path) -> pd.DataFrame:
 
     return stocknames
 
+def create_listing_date_series(stocknames: pd.DataFrame) -> pd.Series:
+    """
+    Return each security's first observed CRSP trading month.
+
+    Index: asset_id (string PERMNO)
+    Values: first trading date (ST_DATE)
+    """
+    dates = stocknames[["PERMNO", "ST_DATE"]].copy()
+
+    dates["ST_DATE"] = pd.to_datetime(
+        dates["ST_DATE"], errors="coerce"
+    )
+
+    dates = dates.dropna(subset=["PERMNO", "ST_DATE"])
+    dates["asset_id"] = dates["PERMNO"].astype("int64").astype(str)
+
+    listing_dates = (
+        dates.groupby("asset_id")["ST_DATE"]
+        .min()
+        .rename("first_trading_date")
+    )
+
+    return listing_dates
+
+
+def calculate_stock_age_months(
+    listing_dates: pd.Series,
+    formation_date: pd.Timestamp,
+    asset_ids: pd.Index,
+) -> pd.Series:
+    """
+    Calculate months since first observed CRSP trading date.
+
+    Age is measured at the portfolio formation date.
+    Missing dates and negative ages remain missing.
+    """
+    starts = pd.to_datetime(
+        listing_dates.reindex(asset_ids),
+        errors="coerce",
+    )
+
+    formation_date = pd.Timestamp(formation_date)
+
+    ages = (
+        (formation_date.year - starts.dt.year) * 12
+        + formation_date.month
+        - starts.dt.month
+    )
+
+    ages = ages.where(ages >= 0).astype("Int64")
+
+    return ages.rename("age_months")
+
 
 def attach_stocknames_info(
     monthly: pd.DataFrame,
@@ -204,3 +258,90 @@ def attach_stocknames_info(
     merged["company_name"] = merged["COMNAM"]
 
     return merged
+
+def load_delisting_data(path: str | Path) -> pd.DataFrame:
+    """Load legacy CRSP monthly delisting records."""
+    path = Path(path)
+
+    if path.suffix.lower() == ".parquet":
+        events = pd.read_parquet(path)
+    elif path.suffix.lower() == ".csv":
+        events = pd.read_csv(path)
+    else:
+        raise ValueError(f"Unsupported delisting file: {path}")
+
+    events = events.copy()
+    events.columns = events.columns.str.upper()
+
+    required = {"KYPERMNO", "MDLSTDT", "MDLSTCD", "MDLRET"}
+    missing = required - set(events.columns)
+
+    if missing:
+        raise ValueError(f"Missing columns: {sorted(missing)}")
+
+    events["KYPERMNO"] = pd.to_numeric(
+        events["KYPERMNO"], errors="raise"
+    ).astype("Int64")
+
+    events["MDLSTCD"] = pd.to_numeric(
+        events["MDLSTCD"], errors="coerce"
+    )
+
+    events["MDLRET"] = pd.to_numeric(
+        events["MDLRET"], errors="coerce"
+    )
+
+    events["delist_month"] = pd.to_datetime(
+        events["MDLSTDT"], errors="coerce"
+    ).dt.to_period("M")
+
+    if events["KYPERMNO"].duplicated().any():
+        raise ValueError("Multiple delisting records per PERMNO")
+
+    return events
+
+
+def apply_delisting_returns(
+    monthly: pd.DataFrame,
+    delisting: pd.DataFrame,
+) -> tuple[pd.DataFrame, dict]:
+
+    adjusted = monthly.copy()
+    lookup = delisting.set_index("KYPERMNO")
+
+    # Match each monthly observation to its security's terminal record.
+    ids = pd.to_numeric(
+        adjusted["KYPERMNO"], errors="raise"
+    ).astype("Int64")
+
+    event_month = ids.map(lookup["delist_month"])
+    event_code = ids.map(lookup["MDLSTCD"])
+    event_return = ids.map(lookup["MDLRET"])
+
+    # Only use a valid MDLRET in the actual non-active terminal month.
+    is_terminal_month = (
+        adjusted["date"].dt.to_period("M").eq(event_month)
+        & event_code.ne(100).fillna(False)
+    )
+
+    replace = is_terminal_month & event_return.notna()
+
+    # Preserve original returns for comparison.
+    adjusted["ret_original"] = adjusted["ret"]
+    adjusted.loc[replace, "ret"] = event_return.loc[replace]
+
+    audit = {
+        "terminal_month_rows": int(is_terminal_month.sum()),
+        "replaced": int(replace.sum()),
+        "filled_missing": int(
+            (replace & adjusted["ret_original"].isna()).sum()
+        ),
+        "replaced_existing": int(
+            (replace & adjusted["ret_original"].notna()).sum()
+        ),
+        "without_mdlret": int(
+            (is_terminal_month & event_return.isna()).sum()
+        ),
+    }
+
+    return adjusted, audit
